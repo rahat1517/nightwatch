@@ -213,6 +213,7 @@ class Session:
         self.draining = False
         self.gap_task = None
         self.gap_for = None
+        self.compile_task = None
 
 
 SESSIONS = {}
@@ -243,18 +244,18 @@ async def process(sess, ev):
     t = ev["type"]
     seq = ev["seq"]
 
-    if t == "SESSION_START":
-        rs = await compiler.compile_ruleset(ev["config"]["rules"])
-        if rs is None:
-            return err("COMPILATION_FAILED", 422)
-        sess.ruleset = rs
-        return (200, dict(ACK))
-
-    if t == "RULES_UPDATE":
-        rs = await compiler.compile_ruleset(ev["rules"])
-        if rs is None:
-            return err("COMPILATION_FAILED", 422)
-        sess.ruleset = rs
+    if t in ("SESSION_START", "RULES_UPDATE"):
+        raw_rs = ev["config"]["rules"] if t == "SESSION_START" else ev["rules"]
+        task = asyncio.ensure_future(compiler.compile_ruleset(raw_rs, deadline_s=COMPILE_TOTAL_S))
+        done, _ = await asyncio.wait({task}, timeout=FIRST_WAIT_S)
+        if task in done:
+            rs = task.result()
+            if rs is None:
+                return err("COMPILATION_FAILED", 422)
+            sess.ruleset = rs
+            return (200, dict(ACK))
+        # Not ready yet: answer ACK now; the night's next event waits for the compile.
+        sess.compile_task = task
         return (200, dict(ACK))
 
     if t == "ANALYST_VERDICT":
@@ -323,7 +324,26 @@ async def process(sess, ev):
     return (200, dict(ACK))
 
 
+COMPILE_TOTAL_S = 22.0
+FIRST_WAIT_S = 6.3
+
+
+async def finish_compile(sess):
+    task = sess.compile_task
+    if task is None:
+        return
+    try:
+        rs = await task
+    except Exception:
+        rs = None
+    if sess.compile_task is task:
+        sess.compile_task = None
+        if rs is not None:
+            sess.ruleset = rs
+
+
 async def run_one(sess, ev):
+    await finish_compile(sess)
     try:
         res = await process(sess, ev)
     except Exception as e:  # never crash the night

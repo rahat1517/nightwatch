@@ -8,6 +8,7 @@ Env vars:
   RULES_CACHE_FILE  optional JSON {text: compiled} preloaded and appended to
 """
 import asyncio
+import random
 import hashlib
 import json
 import os
@@ -111,6 +112,7 @@ Output: {"when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fa
 """
 
 _cache = {}
+_SEM = asyncio.Semaphore(int(os.getenv('LLM_CONCURRENCY', '6')))
 _inflight = {}
 
 
@@ -211,20 +213,21 @@ async def compile_text(text, deadline_s=7.0):
         loop = asyncio.get_event_loop()
         end = loop.time() + deadline_s
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            for attempt in range(6):
+            for attempt in range(40):
                 left = end - loop.time()
                 if left < 0.5:
                     break
                 model = MODELS[attempt % len(MODELS)]
                 try:
-                    res = await asyncio.wait_for(_call_llm(client, text, model), timeout=left)
+                    async with _SEM:
+                        res = await asyncio.wait_for(_call_llm(client, text, model), timeout=min(left, TIMEOUT))
                     if res:
                         _cache[text] = res
                         _save_cache()
                         return res
                 except Exception as e:  # noqa
                     print("compile error:", model, repr(e)[:200], flush=True)
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(min(0.3 * (attempt + 1), 2.0) + random.random() * 0.3)
         return None
 
     fut = asyncio.ensure_future(work())
@@ -235,33 +238,98 @@ async def compile_text(text, deadline_s=7.0):
         _inflight.pop(text, None)
 
 
-async def compile_ruleset(rs, deadline_s=7.0):
+BATCH_SUFFIX = """
+You will receive SEVERAL rule texts as a JSON array. Compile each one independently with all the rules above.
+Output ONLY: {"rules": [<compiled rule 1>, <compiled rule 2>, ...]} with exactly one entry per text, in the same order."""
+
+
+async def _call_batch(client, texts, model):
+    body = {
+        "model": model,
+        "temperature": 0,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT + BATCH_SUFFIX},
+            {"role": "user", "content": "Texts: " + json.dumps(texts, ensure_ascii=False) + "\nOutput:"},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    if REASONING:
+        body["reasoning_effort"] = REASONING
+    hdr = {"Authorization": f"Bearer {API_KEY}"}
+    r = await client.post(f"{BASE_URL}/chat/completions", json=body, headers=hdr)
+    if r.status_code == 400:
+        body.pop("response_format", None)
+        r = await client.post(f"{BASE_URL}/chat/completions", json=body, headers=hdr)
+    r.raise_for_status()
+    obj = _extract_json(r.json()["choices"][0]["message"]["content"])
+    arr = obj.get("rules") if isinstance(obj, dict) else None
+    if not isinstance(arr, list) or len(arr) != len(texts):
+        return None
+    out = [_clean(x) for x in arr]
+    return out if all(out) else None
+
+
+async def compile_batch(texts, deadline_s):
+    """One LLM request for all texts of a ruleset (saves rate limit)."""
+    loop = asyncio.get_event_loop()
+    end = loop.time() + deadline_s
+    async with httpx.AsyncClient(timeout=TIMEOUT + 4) as client:
+        for attempt in range(40):
+            left = end - loop.time()
+            if left < 0.5:
+                break
+            model = MODELS[attempt % len(MODELS)]
+            try:
+                async with _SEM:
+                    res = await asyncio.wait_for(_call_batch(client, texts, model), timeout=min(left, TIMEOUT + 4))
+                if res:
+                    for t, c in zip(texts, res):
+                        _cache[t] = c
+                    _save_cache()
+                    return res
+            except Exception as e:  # noqa
+                print("batch error:", model, repr(e)[:200], flush=True)
+                await asyncio.sleep(min(0.3 * (attempt + 1), 2.0) + random.random() * 0.3)
+    return None
+
+
+_batch_inflight = {}
+
+
+async def compile_ruleset(rs, deadline_s=22.0):
     """Returns a ruleset with compiled rules, or None on failure."""
     rules = rs.get("rules") or []
     todo = [r for r in rules if r.get("enabled")]
-    results = await asyncio.gather(*(compile_text(r["text"], deadline_s) for r in todo))
+    texts = [r["text"] for r in todo]
+    missing = sorted({t for t in texts if t not in _cache})
+    if len(missing) == 1:
+        await compile_text(missing[0], deadline_s)
+    elif missing:
+        key = json.dumps(missing)
+        fut = _batch_inflight.get(key)
+        if fut is None:
+            fut = asyncio.ensure_future(compile_batch(missing, deadline_s))
+            _batch_inflight[key] = fut
+            fut.add_done_callback(lambda f, k=key: _batch_inflight.pop(k, None))
+        res = await asyncio.shield(fut)
+        if res is None:  # batch failed: try one by one with whatever time is left
+            await asyncio.gather(*(compile_text(t, max(deadline_s / 2, 3)) for t in missing if t not in _cache))
     out = []
-    ok = True
-    m = {id(r): c for r, c in zip(todo, results)}
     for r in rules:
         nr = {"id": r["id"], "priority": r["priority"], "enabled": bool(r.get("enabled")),
               "text": r.get("text", "")}
         if nr["enabled"]:
-            c = m.get(id(r))
+            c = _cache.get(r["text"])
             if c is None:
-                ok = False
+                return None
             nr["compiled"] = c
         out.append(nr)
-    if not ok:
-        return None
     return {"version": rs.get("version"), "default": rs["default"], "rules": out}
 
 
 def prefetch(rs):
-    """Start compiling texts as soon as an event arrives (even out of order)."""
+    """Start compiling as soon as a ruleset arrives (even out of order)."""
     try:
-        for r in rs.get("rules") or []:
-            if r.get("enabled") and isinstance(r.get("text"), str) and r["text"] not in _cache:
-                asyncio.ensure_future(compile_text(r["text"]))
+        asyncio.ensure_future(compile_ruleset(rs, 22.0))
     except Exception:
         pass

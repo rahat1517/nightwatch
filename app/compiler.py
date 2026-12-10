@@ -20,6 +20,8 @@ from .engine import KNOWN_FACTS
 BASE_URL = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 API_KEY = os.getenv("LLM_API_KEY", "")
 MODEL = os.getenv("LLM_MODEL", "gpt-4.1-mini")
+MODELS = [m.strip() for m in os.getenv("LLM_MODELS", MODEL).split(",") if m.strip()]
+REASONING = os.getenv("LLM_REASONING", "")
 CACHE_FILE = os.getenv("RULES_CACHE_FILE", "")
 TIMEOUT = float(os.getenv("LLM_TIMEOUT", "6.5"))
 
@@ -177,9 +179,9 @@ def _extract_json(s):
     return json.loads(s[i:j + 1])
 
 
-async def _call_llm(client, text):
+async def _call_llm(client, text, model=MODEL):
     body = {
-        "model": MODEL,
+        "model": model,
         "temperature": 0,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -187,6 +189,8 @@ async def _call_llm(client, text):
         ],
         "response_format": {"type": "json_object"},
     }
+    if REASONING:
+        body["reasoning_effort"] = REASONING
     hdr = {"Authorization": f"Bearer {API_KEY}"}
     r = await client.post(f"{BASE_URL}/chat/completions", json=body, headers=hdr)
     if r.status_code == 400:  # provider without response_format support
@@ -207,18 +211,20 @@ async def compile_text(text, deadline_s=7.0):
         loop = asyncio.get_event_loop()
         end = loop.time() + deadline_s
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            for attempt in range(3):
+            for attempt in range(6):
                 left = end - loop.time()
                 if left < 0.5:
                     break
+                model = MODELS[attempt % len(MODELS)]
                 try:
-                    res = await asyncio.wait_for(_call_llm(client, text), timeout=left)
+                    res = await asyncio.wait_for(_call_llm(client, text, model), timeout=left)
                     if res:
                         _cache[text] = res
                         _save_cache()
                         return res
                 except Exception as e:  # noqa
-                    print("compile error:", repr(e)[:200], flush=True)
+                    print("compile error:", model, repr(e)[:200], flush=True)
+                    await asyncio.sleep(0.2)
         return None
 
     fut = asyncio.ensure_future(work())

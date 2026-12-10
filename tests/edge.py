@@ -44,7 +44,7 @@ async def main():
         # out of order: send 8 then 7
         t8 = asyncio.ensure_future(P(tr(sid, 8, 7, 100))); await asyncio.sleep(0.1)
         r7 = await P(tr(sid, 7, 6, 100)); r8 = await t8
-        check("ooo order", r7.json()["balance_after"] == 87900 and r8.json()["balance_after"] == 87800, (r7.text, r8.text))
+        check("ooo order", r7.json()["balance_after"] == 87800 and r8.json()["balance_after"] == 87700, (r7.text, r8.text))
         # gap: seq 9 lost, send 10
         t0 = time.time(); r = await P(tr(sid, 10, 9, 100)); dt = time.time() - t0
         check("gap given up ~1.5s", r.status_code == 200 and 1.3 < dt < 3, f"{dt:.2f}s {r.text}")

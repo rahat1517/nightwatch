@@ -20,4 +20,6 @@ python tests/replay.py Night_Watch_Night_0.json      # Night 0: 7/7
 python tests/edge.py                                 # edge cases
 python -m tests.compile_test                         # check LLM translations
 ```
+Optional: `LLM_API_KEYS=key1,key2,key3` (keys from different Google projects) multiplies the free rate limit.
+
 Always one worker: state lives in memory per session.

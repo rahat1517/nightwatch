@@ -20,6 +20,14 @@ from .engine import KNOWN_FACTS
 
 BASE_URL = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 API_KEY = os.getenv("LLM_API_KEY", "")
+# Several keys (from different Google projects) multiply the free rate limit.
+KEYS = [k.strip() for k in (os.getenv("LLM_API_KEYS") or API_KEY).split(",") if k.strip()] or [""]
+_rr = [0]
+
+
+def _next_key():
+    _rr[0] += 1
+    return KEYS[_rr[0] % len(KEYS)]
 MODEL = os.getenv("LLM_MODEL", "gpt-4.1-mini")
 MODELS = [m.strip() for m in os.getenv("LLM_MODELS", MODEL).split(",") if m.strip()]
 REASONING = os.getenv("LLM_REASONING", "")
@@ -112,7 +120,7 @@ Output: {"when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fa
 """
 
 _cache = {}
-_SEM = asyncio.Semaphore(int(os.getenv('LLM_CONCURRENCY', '6')))
+_SEM = asyncio.Semaphore(int(os.getenv('LLM_CONCURRENCY', '6')) * max(1, len(KEYS)))
 _inflight = {}
 
 
@@ -181,7 +189,7 @@ def _extract_json(s):
     return json.loads(s[i:j + 1])
 
 
-async def _call_llm(client, text, model=MODEL):
+async def _call_llm(client, text, model=MODEL, key=None):
     body = {
         "model": model,
         "temperature": 0,
@@ -193,7 +201,7 @@ async def _call_llm(client, text, model=MODEL):
     }
     if REASONING:
         body["reasoning_effort"] = REASONING
-    hdr = {"Authorization": f"Bearer {API_KEY}"}
+    hdr = {"Authorization": f"Bearer {key or _next_key()}"}
     r = await client.post(f"{BASE_URL}/chat/completions", json=body, headers=hdr)
     if r.status_code == 400:  # provider without response_format support
         body.pop("response_format", None)
@@ -217,10 +225,10 @@ async def compile_text(text, deadline_s=7.0):
                 left = end - loop.time()
                 if left < 0.5:
                     break
-                model = MODELS[attempt % len(MODELS)]
+                model = MODELS[(attempt // len(KEYS)) % len(MODELS)]
                 try:
                     async with _SEM:
-                        res = await asyncio.wait_for(_call_llm(client, text, model), timeout=min(left, TIMEOUT))
+                        res = await asyncio.wait_for(_call_llm(client, text, model, _next_key()), timeout=min(left, TIMEOUT))
                     if res:
                         _cache[text] = res
                         _save_cache()
@@ -243,7 +251,7 @@ You will receive SEVERAL rule texts as a JSON array. Compile each one independen
 Output ONLY: {"rules": [<compiled rule 1>, <compiled rule 2>, ...]} with exactly one entry per text, in the same order."""
 
 
-async def _call_batch(client, texts, model):
+async def _call_batch(client, texts, model, key=None):
     body = {
         "model": model,
         "temperature": 0,
@@ -255,7 +263,7 @@ async def _call_batch(client, texts, model):
     }
     if REASONING:
         body["reasoning_effort"] = REASONING
-    hdr = {"Authorization": f"Bearer {API_KEY}"}
+    hdr = {"Authorization": f"Bearer {key or _next_key()}"}
     r = await client.post(f"{BASE_URL}/chat/completions", json=body, headers=hdr)
     if r.status_code == 400:
         body.pop("response_format", None)
@@ -278,10 +286,10 @@ async def compile_batch(texts, deadline_s):
             left = end - loop.time()
             if left < 0.5:
                 break
-            model = MODELS[attempt % len(MODELS)]
+            model = MODELS[(attempt // len(KEYS)) % len(MODELS)]
             try:
                 async with _SEM:
-                    res = await asyncio.wait_for(_call_batch(client, texts, model), timeout=min(left, TIMEOUT + 4))
+                    res = await asyncio.wait_for(_call_batch(client, texts, model, _next_key()), timeout=min(left, TIMEOUT + 4))
                 if res:
                     for t, c in zip(texts, res):
                         _cache[t] = c

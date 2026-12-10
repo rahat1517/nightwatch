@@ -1,5 +1,7 @@
 # Night Watch — BYTE CITY AI Hackathon (RUET CSE Fest 2K27)
 
+**Team:** G. M. Rashidul Islam Rahat · Nafiz Mahmud Fardin · Fahim Shahryer Sizan
+
 Real-time fraud rule engine. `GET /health`, `POST /decide`.
 
 - `app/main.py` — validation, per-session ordering (out-of-order buffer, 1500 ms gap give-up, STALE_SEQ),

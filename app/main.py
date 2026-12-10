@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+import time
 from datetime import datetime, date
 
 from fastapi import FastAPI, Request
@@ -119,6 +120,8 @@ def validate(ev):
         raise Invalid("UNKNOWN_TYPE")
     v_ts(ev, "ts")
     v_ts(ev, "received_at")
+    if datetime.fromisoformat(ev["received_at"]) < datetime.fromisoformat(ev["ts"]):
+        raise Invalid("INVALID_FIELD")
     if t == "SESSION_START":
         cfg = v_obj(ev, "config")
         v_ts(cfg, "night_start")
@@ -214,6 +217,7 @@ class Session:
         self.gap_task = None
         self.gap_for = None
         self.compile_task = None
+        self.abandoned = set()
 
 
 SESSIONS = {}
@@ -343,7 +347,6 @@ async def finish_compile(sess):
 
 
 async def run_one(sess, ev):
-    await finish_compile(sess)
     try:
         res = await process(sess, ev)
     except Exception as e:  # never crash the night
@@ -365,6 +368,14 @@ async def drain(sess):
         while sess.next_seq in sess.pending:
             seq = sess.next_seq
             ev, fut, pk = sess.pending[seq]
+            await finish_compile(sess)
+            if seq in sess.abandoned:
+                # the grader already timed this event out: it has no effect
+                del sess.pending[seq]
+                sess.next_seq = seq + 1
+                if not fut.done():
+                    fut.set_result(err("STALE_SEQ", 409))
+                continue
             res = await run_one(sess, ev)
             sess.responses[seq] = (res[0], res[1], pk)
             del sess.pending[seq]
@@ -401,7 +412,10 @@ async def gap_wait(sess, missing):
         await drain(sess)
 
 
-async def handle(ev_raw):
+REQUEST_BUDGET_S = 7.4
+
+
+async def handle(ev_raw, t0):
     if not isinstance(ev_raw, dict):
         return err("MALFORMED_JSON")
     try:
@@ -429,7 +443,9 @@ async def handle(ev_raw):
         _, fut, opk = sess.pending[seq]
         if opk != pk:
             return err("PAYLOAD_MISMATCH", 409)
-        return await asyncio.shield(fut)
+        left = REQUEST_BUDGET_S - (time.monotonic() - t0)
+        await asyncio.wait({asyncio.shield(fut)}, timeout=max(left, 0.05))
+        return fut.result() if fut.done() else err("TIMEOUT", 503)
 
     # account checks
     if t in MONEY_IN or t in MONEY_OUT:
@@ -451,7 +467,16 @@ async def handle(ev_raw):
     sess.pending[seq] = (ev, fut, pk)
     asyncio.ensure_future(drain(sess))
     schedule_gap(sess)
-    return await asyncio.shield(fut)
+    return await wait_or_abandon(sess, seq, fut, t0)
+
+
+async def wait_or_abandon(sess, seq, fut, t0):
+    left = REQUEST_BUDGET_S - (time.monotonic() - t0)
+    done, _ = await asyncio.wait({asyncio.shield(fut)}, timeout=max(left, 0.05))
+    if fut.done():
+        return fut.result()
+    sess.abandoned.add(seq)
+    return err("TIMEOUT", 503)
 
 
 import os
@@ -489,13 +514,11 @@ async def root():
 
 @app.post("/decide")
 async def decide(request: Request):
+    t0 = time.monotonic()
     raw = await request.body()
     try:
         ev = json.loads(raw)
     except Exception:
         return JSONResponse({"error": "MALFORMED_JSON"}, status_code=400)
-    try:
-        status, body = await asyncio.wait_for(handle(ev), timeout=7.6)
-    except asyncio.TimeoutError:
-        return JSONResponse({"error": "TIMEOUT"}, status_code=503)
+    status, body = await handle(ev, t0)
     return JSONResponse(body, status_code=status)

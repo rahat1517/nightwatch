@@ -434,6 +434,29 @@ async def handle(ev_raw):
     return await asyncio.shield(fut)
 
 
+import os
+import httpx
+
+
+async def _keep_alive():
+    """Render free tier sleeps after 15 idle minutes; ping our own public URL."""
+    url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SELF_URL")
+    if not url:
+        return
+    while True:
+        await asyncio.sleep(300)
+        try:
+            async with httpx.AsyncClient(timeout=20) as c:
+                await c.get(url.rstrip("/") + "/health")
+        except Exception:
+            pass
+
+
+@app.on_event("startup")
+async def _startup():
+    asyncio.ensure_future(_keep_alive())
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
